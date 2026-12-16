@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# Install the pinned yt-dlp nightly used by the Sushe service.
+# Install the latest yt-dlp nightly for the Sushe service.
+#
+# Usage:
+#   ./scripts/install-ytdlp.sh                                    # latest nightly
+#   YTDLP_VERSION=2026.12.13.232732 ./scripts/install-ytdlp.sh    # roll back
+#
+# The server's daily cron moves a rolled-back version forward again.
 
 set -euo pipefail
 
@@ -11,9 +17,8 @@ source "$REPO_DIR/.env"
 
 : "${SSH_HOST:?SSH_HOST not set in .env}"
 
-YTDLP_VERSION="2026.08.17.073947"
-YTDLP_URL="https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/${YTDLP_VERSION}/yt-dlp_linux"
-YTDLP_SHA256="7de6f20acccb99d4f926a5e2665bb13f5074b74225c3c428dbd80ac3df53de31"
+YTDLP_RELEASES="https://github.com/yt-dlp/yt-dlp-nightly-builds/releases"
+YTDLP_VERSION="${YTDLP_VERSION:-}"
 SERVICE_USER="${REMOTE_USER:-sushe}"
 REMOTE_APP_DIR="/home/$SERVICE_USER/sushe"
 REMOTE_YTDLP_PATH="$REMOTE_APP_DIR/bin/yt-dlp"
@@ -41,8 +46,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Downloading pinned yt-dlp nightly $YTDLP_VERSION"
-curl --fail --location --silent --show-error "$YTDLP_URL" --output "$LOCAL_YTDLP"
+if [[ -z "$YTDLP_VERSION" ]]; then
+    LATEST_URL="$(curl --fail --location --silent --show-error --head --max-time 30 \
+        --output /dev/null --write-out '%{url_effective}' "$YTDLP_RELEASES/latest")"
+    YTDLP_VERSION="${LATEST_URL##*/}"
+fi
+if [[ ! "$YTDLP_VERSION" =~ ^[0-9]{4}(\.[0-9]+){2,3}$ ]]; then
+    echo "ERROR: unexpected yt-dlp nightly version: $YTDLP_VERSION" >&2
+    exit 1
+fi
+
+echo "==> Downloading yt-dlp nightly $YTDLP_VERSION"
+YTDLP_SHA256="$(curl --fail --location --silent --show-error --max-time 30 \
+    "$YTDLP_RELEASES/download/$YTDLP_VERSION/SHA2-256SUMS" \
+    | awk '$2 == "yt-dlp_linux" { print $1 }')"
+if [[ ! "$YTDLP_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: no published checksum for yt-dlp_linux $YTDLP_VERSION" >&2
+    exit 1
+fi
+curl --fail --location --silent --show-error --max-time 300 \
+    "$YTDLP_RELEASES/download/$YTDLP_VERSION/yt-dlp_linux" --output "$LOCAL_YTDLP"
 
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL_SHA256="$(sha256sum "$LOCAL_YTDLP" | awk '{print $1}')"
@@ -60,8 +83,8 @@ if [[ "$ACTUAL_SHA256" != "$YTDLP_SHA256" ]]; then
 fi
 echo "    SHA-256 verified: $YTDLP_SHA256"
 
-# No remote filesystem mutation occurs before the pinned download passes the
-# hard-coded checksum above.
+# No remote filesystem mutation occurs before the download passes the
+# checksum above.
 SSH_USER="$(run_remote id -un)"
 run_remote_as_service_owner() {
     if [[ "$SSH_USER" == "$SERVICE_USER" ]]; then
@@ -189,4 +212,4 @@ run_remote systemctl is-active --quiet sushe
 echo "    Remote config: $REMOTE_CONFIG"
 echo "    Version: $REMOTE_VERSION"
 echo "    Live application: $LIVE_CONFIG"
-echo "==> Pinned yt-dlp update complete"
+echo "==> yt-dlp update complete"

@@ -39,7 +39,7 @@ deploy:
 update: build
 	./scripts/update.sh
 
-# Install the checksum-pinned service-owned yt-dlp nightly
+# Install the latest service-owned yt-dlp nightly
 update-ytdlp:
 	./scripts/install-ytdlp.sh
 
@@ -70,7 +70,7 @@ help:
 	@echo "Deployment:"
 	@echo "  deploy     - First-time deployment (user, firewall, systemd)"
 	@echo "  update     - Update existing deployment (default)"
-	@echo "  update-ytdlp - Install the pinned service-owned yt-dlp nightly"
+	@echo "  update-ytdlp - Install the latest service-owned yt-dlp nightly"
 	@echo "  verify     - Check deployment status and logs"
 	@echo ""
 	@echo "Development:"

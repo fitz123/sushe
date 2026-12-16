@@ -9,7 +9,6 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 source "$REPO_DIR/.env"
 
 SERVICE_USER="${REMOTE_USER:-sushe}"
-EXPECTED_YTDLP_VERSION="2026.08.17.073947"
 REMOTE_APP_DIR="/home/$SERVICE_USER/sushe"
 REMOTE_YTDLP_PATH="$REMOTE_APP_DIR/bin/yt-dlp"
 REMOTE_ENV_PATH="$REMOTE_APP_DIR/.env"
@@ -30,12 +29,18 @@ run_remote_as_service_owner() {
     fi
 }
 
+# The CGroup section prints command lines, and telegram-bot-api has its API
+# secrets there.
+show_status() {
+    run_remote systemctl status "$1" --no-pager --lines=0 | sed '/CGroup:/,$d'
+}
+
 echo "=== Telegram Bot API Server ==="
-ssh "$SSH_HOST" "sudo systemctl status telegram-bot-api --no-pager | head -15"
+show_status telegram-bot-api
 
 echo ""
 echo "=== Sushe Bot ==="
-ssh "$SSH_HOST" "sudo systemctl status sushe --no-pager | head -15"
+show_status sushe
 
 echo ""
 echo "=== Recent Sushe logs ==="
@@ -64,7 +69,6 @@ YTDLP_VERSION="$(run_remote_as_service_owner "$REMOTE_YTDLP_PATH" --version)"
 echo "Remote config: $REMOTE_CONFIG"
 echo "Live application: $LIVE_CONFIG"
 echo "Version: $YTDLP_VERSION"
-if [[ "$YTDLP_VERSION" != "$EXPECTED_YTDLP_VERSION" ]]; then
-    echo "ERROR: expected yt-dlp $EXPECTED_YTDLP_VERSION" >&2
-    exit 1
-fi
+echo "Last nightly update:"
+run_remote_as_service_owner tail -n 3 "$REMOTE_APP_DIR/yt-dlp-update.log" \
+    || echo "WARNING: no nightly update log; is the crontab entry installed?" >&2

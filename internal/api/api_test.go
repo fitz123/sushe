@@ -66,7 +66,7 @@ func (f *fakeAPIProcessor) Process(ctx context.Context, _ string, progressCb eng
 	return processFn(ctx, progressCb, call)
 }
 
-func (f *fakeAPIProcessor) ProcessPlaylist(ctx context.Context, _ string, progressCb func(int, int, string, float64)) ([]*engine.ProcessResult, error) {
+func (f *fakeAPIProcessor) ProcessPlaylist(ctx context.Context, _ string, _ *downloader.PlaylistInfo, progressCb func(int, int, string, float64)) ([]*engine.ProcessResult, error) {
 	f.mu.Lock()
 	f.playlistCalls++
 	call := f.playlistCalls

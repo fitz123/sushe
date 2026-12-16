@@ -33,7 +33,7 @@ var errAPIEngineDeadline = errors.New("API engine deadline exceeded")
 type apiProcessor interface {
 	IsPlaylist(context.Context, string) (bool, *downloader.PlaylistInfo, error)
 	Process(context.Context, string, engine.ProgressCallback) (*engine.ProcessResult, error)
-	ProcessPlaylist(context.Context, string, func(int, int, string, float64)) ([]*engine.ProcessResult, error)
+	ProcessPlaylist(context.Context, string, *downloader.PlaylistInfo, func(int, int, string, float64)) ([]*engine.ProcessResult, error)
 	Cleanup(*engine.ProcessResult)
 }
 
@@ -196,7 +196,24 @@ func (s *APIService) handleDownload(w http.ResponseWriter, r *http.Request) {
 	// Write started event
 	writeJSON(w, flusher, ProgressEvent{Status: "started", URL: req.URL})
 
-	// Check if playlist
+	// Check if playlist.
+	//
+	// Error handling: IsPlaylist is best-effort for most URLs (yt-dlp metadata
+	// hiccup → fall through to single-video Process which has its own error
+	// path). EXCEPTION: Instagram `/p/<id>` URLs may be carousels AND the
+	// preflight failed with an IG rate-limit / login-required signal. In that
+	// case the single-video fallthrough would run yt-dlp with `--no-playlist`
+	// and either (a) silently download only the first carousel item or (b)
+	// hit the same rate-limit and return a misleading "failed to download"
+	// error. Surface the preflight error as a terminal NDJSON event so the
+	// API caller sees the actual rate-limit cause and can retry.
+	//
+	// IMPORTANT: only IG rate-limit / login-required errors surface. The
+	// benign "not a playlist - single video detected" sentinel from
+	// GetPlaylistInfo for ordinary single `/p/` posts must fall through to
+	// the single-video Process path — otherwise every valid single `/p/`
+	// post would be rejected with a confusing "failed to check Instagram
+	// carousel" error.
 	phase.set("playlist detection")
 	isPlaylist, playlistInfo, playlistErr := s.processor.IsPlaylist(ctx, req.URL)
 	if ctx.Err() != nil {
@@ -206,6 +223,15 @@ func (s *APIService) handleDownload(w http.ResponseWriter, r *http.Request) {
 		handleErr := engineTerminalError(ctx, playlistErr, phase.current(), engineTimeout)
 		logger.Error("API playlist detection failed", "phase", phase.current(), "engine_timeout", engineTimeout, "error", handleErr)
 		writeJSON(w, flusher, ResultEvent{Status: "error", OK: false, Error: handleErr.Error()})
+		s.dedup.Release(dedupKey)
+		return
+	}
+	if playlistErr != nil && downloader.IsInstagramPotentialCarousel(req.URL) && downloader.IsIGRateLimit(playlistErr) {
+		writeJSON(w, flusher, ResultEvent{
+			Status: "error",
+			OK:     false,
+			Error:  fmt.Sprintf("failed to check Instagram carousel: %v", playlistErr),
+		})
 		s.dedup.Release(dedupKey)
 		return
 	}
@@ -285,7 +311,12 @@ func (s *APIService) handleSingleDownload(ctx context.Context, w http.ResponseWr
 }
 
 // handlePlaylistDownload processes a playlist URL.
-func (s *APIService) handlePlaylistDownload(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, req DownloadRequest, info interface{}, dedupKey string, phase *enginePhaseTracker, engineTimeout time.Duration) {
+//
+// info is the *downloader.PlaylistInfo already obtained from IsPlaylist;
+// passing it through to ProcessPlaylist avoids a second yt-dlp metadata
+// fetch (which can rate-limit on IG /p/ carousels even when the first
+// succeeded).
+func (s *APIService) handlePlaylistDownload(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, req DownloadRequest, info *downloader.PlaylistInfo, dedupKey string, phase *enginePhaseTracker, engineTimeout time.Duration) {
 	var finalResult *ResultEvent
 	var handleErr error
 	defer func() {
@@ -309,7 +340,7 @@ func (s *APIService) handlePlaylistDownload(ctx context.Context, w http.Response
 		})
 	}
 
-	results, err := s.processor.ProcessPlaylist(ctx, req.URL, progressCb)
+	results, err := s.processor.ProcessPlaylist(ctx, req.URL, info, progressCb)
 	if err != nil {
 		handleErr = engineTerminalError(ctx, err, phase.current(), engineTimeout)
 		logger.Error("API playlist engine job failed", "phase", phase.current(), "engine_timeout", engineTimeout, "error", handleErr)

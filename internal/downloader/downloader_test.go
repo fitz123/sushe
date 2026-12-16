@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,6 +22,302 @@ func init() {
 	// on every yt-dlp invocation). Initialize at warn to keep test output
 	// uncluttered while exercising real logger calls.
 	logger.Init("warn")
+}
+
+func TestNewYTDLPPath(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "empty uses PATH", path: "", want: "yt-dlp"},
+		{name: "whitespace uses PATH", path: " \t\n", want: "yt-dlp"},
+		{name: "configured path is trimmed", path: "  /opt/sushe/yt-dlp \t", want: "/opt/sushe/yt-dlp"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := New("", tt.path)
+			if d.ytdlpPath != tt.want {
+				t.Errorf("New(%q).ytdlpPath = %q, want %q", tt.path, d.ytdlpPath, tt.want)
+			}
+		})
+	}
+}
+
+func TestYTDLPTerminalErrorOwnDeadline(t *testing.T) {
+	d := &Downloader{timeout: 37 * time.Millisecond}
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), errYTDLPDeadline)
+	defer cancel()
+	<-ctx.Done()
+
+	err := d.ytdlpTerminalError(ctx, errors.New("signal: killed"))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ytdlpTerminalError() = %v, want context deadline exceeded", err)
+	}
+	if !strings.Contains(err.Error(), d.timeout.String()) {
+		t.Fatalf("ytdlpTerminalError() = %q, want bound %q", err, d.timeout)
+	}
+}
+
+func TestYTDLPTerminalErrorPreservesCallerCancellation(t *testing.T) {
+	d := &Downloader{timeout: time.Hour}
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, cancelTimeout := context.WithTimeoutCause(parent, d.timeout, errYTDLPDeadline)
+	cancelParent()
+	defer cancelTimeout()
+	<-ctx.Done()
+
+	want := errors.New("signal: killed")
+	if got := d.ytdlpTerminalError(ctx, want); got != want {
+		t.Fatalf("ytdlpTerminalError() = %v, want original error %v", got, want)
+	}
+}
+
+func TestYTDLPChildProcessHelper(t *testing.T) {
+	if os.Getenv("SUSHE_YTDLP_CHILD_HELPER") != "1" {
+		return
+	}
+
+	child := exec.Command("sleep", "5")
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	if err := child.Start(); err != nil {
+		os.Exit(2)
+	}
+	_ = child.Wait()
+	os.Exit(0)
+}
+
+func TestDownloadReportsOwnSubprocessTimeoutBound(t *testing.T) {
+	logger.Init("error")
+
+	tmpDir := t.TempDir()
+	executablePath := filepath.Join(tmpDir, "yt-dlp-stub")
+	// Simulate yt-dlp waiting for an ffmpeg child that inherited its output
+	// pipes. Killing only yt-dlp leaves the child holding those pipes open.
+	stub := "#!/bin/sh\nexec \"$YTDLP_HELPER_BINARY\" -test.run '^TestYTDLPChildProcessHelper$'\n"
+	if err := os.WriteFile(executablePath, []byte(stub), 0755); err != nil {
+		t.Fatalf("write yt-dlp stub: %v", err)
+	}
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test binary: %v", err)
+	}
+	t.Setenv("YTDLP_HELPER_BINARY", testBinary)
+	t.Setenv("SUSHE_YTDLP_CHILD_HELPER", "1")
+
+	tests := []struct {
+		name       string
+		progressCb ProgressCallback
+	}{
+		{name: "combined output"},
+		{name: "streamed progress", progressCb: func(Progress) {}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := New("", executablePath)
+			d.downloadDir = filepath.Join(tmpDir, strings.ReplaceAll(tt.name, " ", "-"))
+			d.timeout = 500 * time.Millisecond
+
+			startedAt := time.Now()
+			_, err := d.DownloadWithProgress(context.Background(), "https://example.com/video", tt.progressCb)
+			if err == nil {
+				t.Fatal("DownloadWithProgress() error = nil, want subprocess deadline error")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("DownloadWithProgress() error = %v, want context deadline exceeded", err)
+			}
+			if !strings.Contains(err.Error(), "yt-dlp subprocess deadline exceeded after "+d.timeout.String()) {
+				t.Fatalf("DownloadWithProgress() error = %q, want per-download bound %q", err, d.timeout)
+			}
+			if elapsed := time.Since(startedAt); elapsed > 2*time.Second {
+				t.Fatalf("DownloadWithProgress() took %s, subprocess timeout was not enforced promptly", elapsed)
+			}
+		})
+	}
+}
+
+func cancelWhenMarkerAppears(ctx context.Context, cancel context.CancelFunc, markerPath string) {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(markerPath); err == nil {
+			cancel()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestDownloadStopsWhenVideoProbeContextIsCanceled(t *testing.T) {
+	logger.Init("error")
+	tmpDir := t.TempDir()
+	ytdlpPath := filepath.Join(tmpDir, "yt-dlp-stub")
+	if err := os.WriteFile(ytdlpPath, []byte("#!/bin/sh\nset -eu\n: > video.mp4\n"), 0755); err != nil {
+		t.Fatalf("write yt-dlp stub: %v", err)
+	}
+	ffprobePath := filepath.Join(tmpDir, "ffprobe")
+	probeMarker := filepath.Join(tmpDir, "probe-started")
+	if err := os.WriteFile(ffprobePath, []byte("#!/bin/sh\nprintf 'started\\n' > \"$PROBE_MARKER\"\nexec sleep 5\n"), 0755); err != nil {
+		t.Fatalf("write ffprobe stub: %v", err)
+	}
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PROBE_MARKER", probeMarker)
+
+	d := New("", ytdlpPath)
+	d.downloadDir = filepath.Join(tmpDir, "downloads")
+	d.timeout = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go cancelWhenMarkerAppears(ctx, cancel, probeMarker)
+
+	startedAt := time.Now()
+	_, err := d.Download(ctx, "https://example.com/video")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Download() error = %v, want context canceled", err)
+	}
+	if !strings.Contains(err.Error(), "video codec probe canceled") {
+		t.Fatalf("Download() error = %q, want codec probe cancellation", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed > 3*time.Second {
+		t.Fatalf("Download() took %s, ffprobe did not inherit the caller context", elapsed)
+	}
+}
+
+func TestDownloadDoesNotIgnoreContextCancellationDuringFaststart(t *testing.T) {
+	logger.Init("error")
+	tmpDir := t.TempDir()
+	ytdlpPath := filepath.Join(tmpDir, "yt-dlp-stub")
+	if err := os.WriteFile(ytdlpPath, []byte("#!/bin/sh\nset -eu\n: > video.mp4\n"), 0755); err != nil {
+		t.Fatalf("write yt-dlp stub: %v", err)
+	}
+	ffprobePath := filepath.Join(tmpDir, "ffprobe")
+	if err := os.WriteFile(ffprobePath, []byte("#!/bin/sh\nprintf 'h264\\n'\n"), 0755); err != nil {
+		t.Fatalf("write ffprobe stub: %v", err)
+	}
+	ffmpegPath := filepath.Join(tmpDir, "ffmpeg")
+	faststartMarker := filepath.Join(tmpDir, "faststart-started")
+	if err := os.WriteFile(ffmpegPath, []byte("#!/bin/sh\nprintf 'started\\n' > \"$FASTSTART_MARKER\"\nexec sleep 5\n"), 0755); err != nil {
+		t.Fatalf("write ffmpeg stub: %v", err)
+	}
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FASTSTART_MARKER", faststartMarker)
+
+	d := New("", ytdlpPath)
+	d.downloadDir = filepath.Join(tmpDir, "downloads")
+	d.timeout = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go cancelWhenMarkerAppears(ctx, cancel, faststartMarker)
+
+	_, err := d.Download(ctx, "https://example.com/video")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Download() error = %v, want context canceled", err)
+	}
+	if !strings.Contains(err.Error(), "faststart canceled") {
+		t.Fatalf("Download() error = %q, want faststart cancellation instead of original-file fallback", err)
+	}
+}
+
+func TestReencodeWaitsForProgressReader(t *testing.T) {
+	logger.Init("error")
+	tmpDir := t.TempDir()
+	inputPath := filepath.Join(tmpDir, "video.mp4")
+	if err := os.WriteFile(inputPath, []byte("video"), 0644); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	ffprobePath := filepath.Join(tmpDir, "ffprobe")
+	ffprobeStub := `#!/bin/sh
+printf '%s\n' '{"format":{"duration":"10","size":"5","bit_rate":"1"},"streams":[{"codec_type":"video","width":1,"height":1}]}'
+`
+	if err := os.WriteFile(ffprobePath, []byte(ffprobeStub), 0755); err != nil {
+		t.Fatalf("write ffprobe stub: %v", err)
+	}
+	ffmpegPath := filepath.Join(tmpDir, "ffmpeg")
+	if err := os.WriteFile(ffmpegPath, []byte("#!/bin/sh\nprintf 'time=00:00:01.00\\n' >&2\n"), 0755); err != nil {
+		t.Fatalf("write ffmpeg stub: %v", err)
+	}
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	callbackDone := make(chan struct{})
+	d := New("", "")
+	_, err := d.ReencodeToH264(context.Background(), inputPath, func(Progress) {
+		time.Sleep(50 * time.Millisecond)
+		close(callbackDone)
+	})
+	if err != nil {
+		t.Fatalf("ReencodeToH264() error = %v", err)
+	}
+	select {
+	case <-callbackDone:
+	default:
+		t.Fatal("ReencodeToH264 returned before its progress reader completed")
+	}
+}
+
+func TestConfiguredYTDLPExecutableIsInvoked(t *testing.T) {
+	logger.Init("error")
+
+	tmpDir := t.TempDir()
+	markerPath := filepath.Join(tmpDir, "invoked")
+	expectedTMPDIR := filepath.Join(tmpDir, "downloads")
+	executablePath := filepath.Join(tmpDir, "yt-dlp-stub")
+	stub := `#!/bin/sh
+set -eu
+printf '%s\n' "$TMPDIR" > "$YTDLP_MARKER"
+printf '%s\n' '{"id":"video-1","title":"Stub Video","url":"https://example.com/video-1","duration":1,"playlist_title":"Stub Playlist","playlist_id":"stub-playlist"}'
+printf '%s\n' '{"id":"video-2","title":"Stub Video 2","url":"https://example.com/video-2","duration":1,"playlist_title":"Stub Playlist","playlist_id":"stub-playlist"}'
+`
+	if err := os.WriteFile(executablePath, []byte(stub), 0755); err != nil {
+		t.Fatalf("write yt-dlp stub: %v", err)
+	}
+	t.Setenv("YTDLP_MARKER", markerPath)
+	t.Setenv("TMPDIR", filepath.Join(tmpDir, "inherited"))
+
+	d := New("", executablePath)
+	d.downloadDir = expectedTMPDIR
+	info, err := d.GetPlaylistInfo(context.Background(), "https://example.com/playlist")
+	if err != nil {
+		t.Fatalf("GetPlaylistInfo() error = %v", err)
+	}
+	if info.PlaylistCount != 2 || len(info.Entries) != 2 {
+		t.Fatalf("GetPlaylistInfo() = %+v, want two parsed entries", info)
+	}
+	gotTMPDIR, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read configured executable marker: %v", err)
+	}
+	if got := strings.TrimSpace(string(gotTMPDIR)); got != expectedTMPDIR {
+		t.Errorf("configured executable TMPDIR = %q, want %q", got, expectedTMPDIR)
+	}
+}
+
+func TestDefaultYTDLPExecutableUsesPATH(t *testing.T) {
+	tmpDir := t.TempDir()
+	markerPath := filepath.Join(tmpDir, "invoked")
+	executablePath := filepath.Join(tmpDir, "yt-dlp")
+	stub := `#!/bin/sh
+set -eu
+printf 'invoked\n' > "$YTDLP_MARKER"
+`
+	if err := os.WriteFile(executablePath, []byte(stub), 0755); err != nil {
+		t.Fatalf("write yt-dlp stub: %v", err)
+	}
+	t.Setenv("PATH", tmpDir)
+	t.Setenv("YTDLP_MARKER", markerPath)
+
+	d := New("", "")
+	if err := d.ytdlpCommand(context.Background(), "").Run(); err != nil {
+		t.Fatalf("run default yt-dlp executable: %v", err)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("default executable was not resolved from PATH: %v", err)
+	}
 }
 
 func TestCookieArgs(t *testing.T) {
@@ -263,6 +560,37 @@ func TestCanStreamCopyDecision(t *testing.T) {
 					tt.videoCodec, tt.audioCodec, tt.pixFmt, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSanitizeYTDLPOutput(t *testing.T) {
+	input := strings.Join([]string{
+		`[generic] Extracting URL: https://media.example/video.mp4?expires=123&srcIp=192.0.2.1&sig=secret`,
+		`[generic] video.mp4?expires=123&srcAg=GECKO&sig=secret: Downloading webpage`,
+		`ERROR: HTTP Error 403 with access_token=secret`,
+	}, "\n")
+
+	got := sanitizeYTDLPOutput(input)
+	for _, forbidden := range []string{
+		"media.example",
+		"video.mp4?expires",
+		"192.0.2.1",
+		"sig=secret",
+		"access_token=secret",
+	} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("sanitizeYTDLPOutput() leaked %q in %q", forbidden, got)
+		}
+	}
+	for _, required := range []string{"<redacted-url>", "<redacted-query-url>", "access_token=<redacted>", "HTTP Error 403"} {
+		if !strings.Contains(got, required) {
+			t.Errorf("sanitizeYTDLPOutput() missing %q in %q", required, got)
+		}
+	}
+
+	err := formatYtdlpError(errors.New("exit status 1"), input)
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "media.example") {
+		t.Fatalf("formatYtdlpError() leaked sanitized source data: %q", err)
 	}
 }
 
@@ -1589,6 +1917,7 @@ func TestRunWithCookieFallback_NonIGUsesCookiesUpFront(t *testing.T) {
 	d := &Downloader{
 		downloadDir: workDir,
 		timeout:     30 * time.Second,
+		ytdlpPath:   "yt-dlp",
 		cookiesPath: "/fake/cookies.txt",
 	}
 	const ytURL = "https://www.youtube.com/watch?v=abc123"
@@ -1616,6 +1945,7 @@ func TestRunWithCookieFallback_IGAnonymousFirst(t *testing.T) {
 	d := &Downloader{
 		downloadDir: workDir,
 		timeout:     30 * time.Second,
+		ytdlpPath:   "yt-dlp",
 		cookiesPath: "/fake/cookies.txt",
 	}
 	const igURL = "https://www.instagram.com/reel/ABC123/"
@@ -1643,6 +1973,7 @@ func TestRunWithCookieFallback_IGRetriesWithCookies(t *testing.T) {
 	d := &Downloader{
 		downloadDir: workDir,
 		timeout:     30 * time.Second,
+		ytdlpPath:   "yt-dlp",
 		cookiesPath: "/fake/cookies.txt",
 	}
 	const igURL = "https://www.instagram.com/p/abc/"
@@ -1677,6 +2008,7 @@ func TestRunWithCookieFallback_NonIGNoCooldown(t *testing.T) {
 	d := &Downloader{
 		downloadDir: workDir,
 		timeout:     30 * time.Second,
+		ytdlpPath:   "yt-dlp",
 		cookiesPath: "/fake/cookies.txt",
 	}
 	const ytURL = "https://www.youtube.com/watch?v=abc"
@@ -1702,6 +2034,7 @@ func TestRunWithCookieFallback_IGSetsCooldown(t *testing.T) {
 	d := &Downloader{
 		downloadDir: workDir,
 		timeout:     30 * time.Second,
+		ytdlpPath:   "yt-dlp",
 		// Empty cookiesPath: no retry, single failing attempt, but the
 		// cooldown stamp must still fire because the error matches.
 		cookiesPath: "",

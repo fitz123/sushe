@@ -7,7 +7,8 @@
 #
 # What this script does (operator-only, narrow sudo):
 #   1. Validate local cookies file exists
-#   2. Upload to ~/.config/sushe/cookies.txt (mode 0600, owner sushe)
+#   2. Merge it into ~/.config/sushe/cookies.txt (mode 0600, owner sushe): the
+#      sites in the local file are replaced, all other sites stay
 #   3. Verify the systemd drop-in is already installed (Environment includes
 #      SUSHE_COOKIES) — fails with helpful instructions if not
 #   4. sudo systemctl restart sushe (this command IS in the operator allowlist)
@@ -18,7 +19,7 @@
 #
 # Usage:
 #   ./scripts/install-cookies.sh                       # uses www.instagram.com_cookies.txt
-#   ./scripts/install-cookies.sh path/to/cookies.txt   # explicit source path
+#   ./scripts/install-cookies.sh www.youtube.com_cookies.txt   # another site
 
 set -euo pipefail
 
@@ -29,6 +30,9 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 source "$REPO_DIR/.env"
 
 : "${SSH_HOST:?SSH_HOST not set in .env}"
+
+# shellcheck source=scripts/lib-cookies.sh
+source "$SCRIPT_DIR/lib-cookies.sh"
 
 LOCAL_COOKIES="${1:-$REPO_DIR/www.instagram.com_cookies.txt}"
 SERVICE_USER="${REMOTE_USER:-sushe}"
@@ -41,32 +45,13 @@ if [[ ! -f "$LOCAL_COOKIES" ]]; then
 fi
 echo "==> Local cookies file: $LOCAL_COOKIES ($(wc -c <"$LOCAL_COOKIES") bytes)"
 
-# Probe SSH login user. The script supports two modes:
-#   - SSH_HOST resolves to SERVICE_USER (the service account, narrow sudo):
-#     direct file ops in own home, no sudo for file work.
-#   - SSH_HOST resolves to a different (admin) account with unrestricted sudo:
-#     stage to /tmp then sudo install -o SERVICE_USER -m 0600 to absolute path.
+# SSH_HOST may log in as SERVICE_USER (narrow sudo) or as an admin account
+# with unrestricted sudo; both are supported.
 SSH_USER="$(ssh "$SSH_HOST" 'id -un')"
 
-# Step 2: upload cookies file
-echo "==> Step 2: upload cookies file (ssh user: $SSH_USER, service user: $SERVICE_USER)"
-if [[ "$SSH_USER" == "$SERVICE_USER" ]]; then
-    # Service-user mode: own home, no sudo needed for file work.
-    ssh "$SSH_HOST" "mkdir -p ~/.config/sushe && chmod 700 ~/.config/sushe"
-    scp "$LOCAL_COOKIES" "$SSH_HOST:.config/sushe/cookies.txt"
-    ssh "$SSH_HOST" "chmod 600 $REMOTE_COOKIES_PATH && ls -la $REMOTE_COOKIES_PATH"
-else
-    # Admin-user mode: stage + sudo install to service user's home.
-    TMP_REMOTE="$(ssh "$SSH_HOST" 'mktemp /tmp/sushe-cookies-XXXXXX')"
-    scp "$LOCAL_COOKIES" "$SSH_HOST:$TMP_REMOTE"
-    ssh "$SSH_HOST" bash -s <<REMOTE
-set -e
-trap 'rm -f $TMP_REMOTE' EXIT
-sudo install -d -o $SERVICE_USER -g $SERVICE_USER -m 0700 /home/$SERVICE_USER/.config/sushe
-sudo install -o $SERVICE_USER -g $SERVICE_USER -m 0600 $TMP_REMOTE $REMOTE_COOKIES_PATH
-sudo ls -la $REMOTE_COOKIES_PATH
-REMOTE
-fi
+# Step 2: merge cookies into the server's file
+echo "==> Step 2: merge cookies (ssh user: $SSH_USER, service user: $SERVICE_USER)"
+merge_remote_cookies "$LOCAL_COOKIES" "$REMOTE_COOKIES_PATH" "$SERVICE_USER"
 
 # Step 3: pre-flight — verify the merged unit has both required directives
 # BEFORE we restart. We check:
@@ -141,7 +126,7 @@ fi
 echo "    OK — live process: $LIVE_ENV"
 
 echo
-echo "==> Cookies refresh complete. Smoke-test by sending a previously-failing Instagram URL to the bot."
+echo "==> Cookies refresh complete. Smoke-test by sending a previously-failing URL to the bot."
 
 # ============================================================================
 # ONE-TIME UNIT SETUP (NOT performed by this script):
@@ -159,5 +144,5 @@ echo "==> Cookies refresh complete. Smoke-test by sending a previously-failing I
 # only has narrow sudo for systemctl restart/status, sushe-logs, etc.).
 #
 # After deploy.sh has run once (or any subsequent re-run), this script handles
-# all routine cookies refreshes when the Instagram session expires.
+# all routine cookies refreshes when a site's session expires.
 # ============================================================================

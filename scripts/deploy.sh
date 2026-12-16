@@ -11,6 +11,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 BIN_DIR="$REPO_DIR/bin"
 
+# shellcheck source=scripts/lib-cookies.sh
+source "$SCRIPT_DIR/lib-cookies.sh"
+
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -202,22 +205,8 @@ transfer_cookies() {
         return 0
     fi
     log "Transferring cookies file..."
-    # Stage to /tmp on the server (the SSH login user can write there
-    # regardless of who they are) then sudo-install to the absolute target
-    # path with sushe ownership and mode 0600. Direct scp to ~/.config/sushe
-    # would land in the SSH login user's home (e.g. /root/.config/...) when
-    # make deploy is run as an admin/root SSH user, NOT in /home/sushe/.config.
-    # mktemp on the remote avoids local $$ collisions; trap ensures cleanup
-    # even if install fails.
-    local tmp_remote
-    tmp_remote="$(ssh "$SSH_HOST" 'mktemp /tmp/sushe-cookies-XXXXXX')"
-    scp "$local_cookies" "$SSH_HOST:$tmp_remote"
-    ssh "$SSH_HOST" bash -s <<REMOTE
-set -e
-trap 'rm -f $tmp_remote' EXIT
-sudo install -o $REMOTE_USER -g $REMOTE_USER -m 0600 $tmp_remote /home/$REMOTE_USER/.config/sushe/cookies.txt
-REMOTE
-    success "Cookies file deployed to /home/$REMOTE_USER/.config/sushe/cookies.txt"
+    merge_remote_cookies "$local_cookies" "/home/$REMOTE_USER/.config/sushe/cookies.txt" "$REMOTE_USER"
+    success "Cookies merged into /home/$REMOTE_USER/.config/sushe/cookies.txt"
 }
 
 # Transfer all binaries to server.

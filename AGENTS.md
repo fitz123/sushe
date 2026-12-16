@@ -36,7 +36,9 @@ sushe/
 ├── scripts/
 │   ├── deploy.sh               # Full server deployment
 │   ├── update.sh               # Quick binary update
-│   ├── install-ytdlp.sh        # Install pinned service-owned yt-dlp nightly
+│   ├── install-ytdlp.sh        # Install the latest service-owned yt-dlp nightly
+│   ├── install-cookies.sh      # Merge one site's cookies into the server's file
+│   ├── lib-cookies.sh          # Cookie merge shared by install-cookies.sh and deploy.sh
 │   ├── verify.sh               # Service status check
 │   └── build-bot-api.sh        # Build telegram-bot-api server
 ├── bin/                        # Built binaries (gitignored)
@@ -214,7 +216,7 @@ SUSHE_COOKIES=<path>              # absolute path to Netscape-format cookies fil
 SUSHE_YTDLP=<path>                # yt-dlp executable; empty uses `yt-dlp` from PATH
 ```
 
-Note: `SUSHE_COOKIES` is set on the server via systemd (see "Cookies for authenticated downloads" below), not in `.env`. The pinned updater writes `SUSHE_YTDLP` only to the remote application `.env`; it does not alter the local deploy `.env`, which holds SSH/deploy configuration.
+Note: `SUSHE_COOKIES` is set on the server via systemd (see "Cookies for authenticated downloads" below), not in `.env`. `make update-ytdlp` writes `SUSHE_YTDLP` only to the remote application `.env`; it does not alter the local deploy `.env`, which holds SSH/deploy configuration.
 
 ## Key Functions
 
@@ -345,7 +347,9 @@ This section describes restricted access for an AI developer agent working on th
 | Path | Description |
 |------|-------------|
 | `/home/sushe/sushe/bin/sushe` | Bot binary |
-| `/home/sushe/sushe/bin/yt-dlp` | Checksum-pinned service yt-dlp binary |
+| `/home/sushe/sushe/bin/yt-dlp` | Service yt-dlp nightly, updated daily by cron |
+| `/home/sushe/sushe/bin/deno` | JavaScript runtime for yt-dlp, updated weekly by cron |
+| `/home/sushe/.config/yt-dlp/config` | Points yt-dlp at Deno |
 | `/tmp/sushe/` | Temp directory for downloads/encoding |
 | `/usr/local/bin/yt-dlp` | System yt-dlp fallback when `SUSHE_YTDLP` is empty |
 
@@ -393,25 +397,38 @@ This section describes restricted access for an AI developer agent working on th
 3. **Workflow:**
    - `make build` — cross-compile the bot binary
    - `make update` — build + scp + restart; works for both admin and restricted service-user SSH logins
-   - `make update-ytdlp` — install the pinned nightly, update the remote application `.env`, and restart only Sushe
-   - `make verify` — check service status, recent logs, live yt-dlp path, and pinned version
+   - `make update-ytdlp` — install the latest nightly, update the remote application `.env`, and restart only Sushe
+   - `make verify` — check service status, recent logs, live yt-dlp path and version, and the last nightly update
 
-### Pinned yt-dlp nightly
+### yt-dlp nightly
 
-`make update-ytdlp` downloads the official Linux standalone nightly
-`2026.08.17.073947`, verifies its hard-coded SHA-256 before touching the
-server, and atomically installs it as `/home/sushe/sushe/bin/yt-dlp`. The
-script preserves every unrelated line in the remote application `.env` while
-setting `SUSHE_YTDLP=/home/sushe/sushe/bin/yt-dlp`, restarts only
-`sushe.service`, and verifies the exact binary version plus the restarted
-application's configured yt-dlp path from its startup log.
+The `sushe` user's crontab updates `/home/sushe/sushe/bin/yt-dlp` to the latest
+nightly every day at 04:17 UTC (log: `/home/sushe/sushe/yt-dlp-update.log`).
 
-The script supports the restricted `sushe` login without privileged file
-operations; its only sudo command in that mode is the allowlisted
-`systemctl restart sushe`. It also retains an admin-login path for initial
-operator setup. To change the pin, update the version, release URL, checksum,
-and expected version in `scripts/install-ytdlp.sh` and `scripts/verify.sh`
-together.
+`make update-ytdlp` does the same on demand, and also sets up a server that has
+no service-owned binary yet: it downloads the latest official Linux nightly,
+verifies it against the checksum published with that release before touching the
+server, installs it atomically, sets `SUSHE_YTDLP` in the remote application
+`.env` (every other line is preserved), restarts only `sushe.service`, and checks
+the installed version and the live path.
+
+To roll back, name a version; the next nightly cron run moves it forward again:
+
+```
+YTDLP_VERSION=2026.12.13.232732 make update-ytdlp
+```
+
+The script works with the restricted `sushe` login (its only sudo command is the
+allowlisted `systemctl restart sushe`) and with an admin login.
+
+### Deno for YouTube
+
+With login cookies, yt-dlp needs a JavaScript runtime for YouTube; without one it
+reports `Only images are available for download`. Deno lives at
+`/home/sushe/sushe/bin/deno`, and `/home/sushe/.config/yt-dlp/config` holds
+`--js-runtimes deno:/home/sushe/sushe/bin/deno`. The same crontab runs
+`deno upgrade` on Sundays at 04:47 UTC (log: `/home/sushe/sushe/deno-update.log`).
+`make deploy` does not set this up.
 
 ### Cookies for authenticated downloads
 
@@ -439,7 +456,7 @@ When `SUSHE_COOKIES` is unset, behavior is unchanged: every invocation is anonym
 
 `make deploy` (i.e. `scripts/deploy.sh`) handles the full setup, including:
 - creating `/home/sushe/.config/sushe/` (mode 0700, owner sushe)
-- transferring `www.instagram.com_cookies.txt` from the repo root if it exists locally (mode 0600)
+- merging `www.instagram.com_cookies.txt` from the repo root into the server's cookies file, if it exists locally
 - writing `/etc/systemd/system/sushe.service` with `Environment=SUSHE_COOKIES=...` and `ReadWritePaths=.../.config/sushe` inline
 - removing any obsolete `cookies.conf` drop-in left over from earlier flows
 - `daemon-reload` + restart
@@ -448,15 +465,16 @@ When `SUSHE_COOKIES` is unset, behavior is unchanged: every invocation is anonym
 
 **Routine operator workflow (cookies refresh when session expires):**
 
-Instagram cookies typically last weeks-to-months. When the session expires the bot starts failing with `login required` again. Refresh from the local repo (no sudo on the operator side — only `systemctl restart sushe`, which is in the operator allowlist):
+Instagram cookies typically last weeks-to-months. When the session expires the bot starts failing with `login required` again; for YouTube the sign is `Sign in to confirm you're not a bot`. Refresh from the local repo (no sudo on the operator side — only `systemctl restart sushe`, which is in the operator allowlist):
 
 ```
-./scripts/install-cookies.sh
+./scripts/install-cookies.sh                               # www.instagram.com_cookies.txt
+./scripts/install-cookies.sh www.youtube.com_cookies.txt   # YouTube
 ```
 
-The script uploads the local `www.instagram.com_cookies.txt` to `~/.config/sushe/cookies.txt`, pre-flights `Environment` + `ReadWritePaths` on the server (aborts with a helpful message pointing at `make deploy` if the unit is missing the required directives), restarts via the allowlisted `sudo systemctl restart sushe`, and verifies the live process picked up the new env via `/proc/<MainPID>/environ`.
+The script merges the local file into `~/.config/sushe/cookies.txt`: cookies of the sites in that file are replaced, all other sites keep theirs. It then pre-flights `Environment` + `ReadWritePaths` on the server (aborts with a helpful message pointing at `make deploy` if the unit is missing the required directives), restarts via the allowlisted `sudo systemctl restart sushe`, and verifies the live process picked up the new env via `/proc/<MainPID>/environ`.
 
-**Hygiene:** use a dedicated Instagram account for the bot (not your personal one) to avoid the main account being flagged for unusual access patterns.
+**Hygiene:** use dedicated Instagram and Google accounts for the bot (not your personal ones) to avoid the main account being flagged for unusual access patterns.
 
 **Do NOT** put `SUSHE_COOKIES` in `.env` — it is server-side config written into the systemd unit by `scripts/deploy.sh`. `.env` is for local-machine deploy config only.
 
